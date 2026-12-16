@@ -26,7 +26,7 @@ WORK_DIR=/path/to/work bash scripts/serve_models.sh   # MiniCPM-o :28900, Qwen3-
 Gateway and client, from this folder, on the machine whose screen should be operated:
 
 ```bash
-pip install playwright httpx fastapi "uvicorn[standard]" websockets pillow anthropic pynput comtypes
+pip install playwright httpx fastapi "pydantic>=2.7" "uvicorn[standard]" websockets pillow anthropic pynput comtypes
 playwright install chromium
 python -m uvicorn gateway.server:app --port 8900      # then open http://127.0.0.1:8900
 ```
@@ -39,6 +39,7 @@ Environment:
 * `EXECUTOR_BASE_URL`, `EXECUTOR_MODEL`: the router and fast path (default Qwen3.8-27B on :28903).
 * `VISION_MODEL`: the screenshot executor. A `claude-*` name uses the Anthropic API (`ANTHROPIC_API_KEY`); anything else
   goes to `EXECUTOR_BASE_URL`. Defaults to `EXECUTOR_MODEL`.
+* The router accepts Chat Completions `message.tool_calls` and Qwen XML. Set `EXECUTOR_STYLE=tools` for a vision model that streams function calls. The executor assembles argument fragments by index and pairs each result with its call ID. The default executor still uses action lines.
 * `DESKTOP=1`: operate the real Windows desktop instead of the isolated browser. Any physical key or click stops the task.
 * `ASR_BASE_URL`, `ASR_MODEL`, `FRONT_WS` (off by default), `START_URL`, `VOCABULARY` (names the recognizer tends to
   mangle), `HEADED=1` to watch the browser window, `DUMP_DIR` to keep screenshots and the action log.

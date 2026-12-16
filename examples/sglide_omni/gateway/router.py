@@ -6,6 +6,7 @@ import re
 
 import httpx
 from gateway.executor import DESKTOP, parse_tool_call, tool
+from gateway.tool_calls import ToolCall, tool_parameters
 
 # Note (Jiaxin Deng): dictation and opening an app need no look at the screen, and a call without an image is about
 # three times faster than a screenshot step; it also cannot be distracted by what is on the screen.
@@ -70,6 +71,7 @@ else:
         ),
     )
 
+ROUTER_PARAMETERS = tool_parameters(ROUTER_TOOLS)
 
 # Instant commands, after Freefall's grammar: exact phrasings resolved with no model call. Anything longer or
 # vaguer falls through to the model.
@@ -162,10 +164,21 @@ async def route_request(
         .raise_for_status()
         .json()
     )
-    try:
-        route = parse_tool_call(reply["choices"][0]["message"].get("content") or "")
-    except AttributeError:
-        return {"action": "look"}
+    choice = reply["choices"][0]
+    message = choice["message"]
+    calls = message.get("tool_calls")
+    if calls is not None and calls != []:
+        if choice.get("finish_reason") in ("length", "content_filter"):
+            raise ValueError("Incomplete routing tool call")
+        elif not isinstance(calls, list) or len(calls) != 1:
+            raise ValueError("Expected a single routing tool call")
+        else:
+            route = ToolCall.model_validate(calls[0]).action(ROUTER_PARAMETERS)
+    else:
+        try:
+            route = parse_tool_call(message.get("content") or "")
+        except AttributeError:
+            return {"action": "look"}
     if route["action"] == "dictate":
         # Note (Jiaxin Deng): the typed text is cut from the transcript, never regenerated: this model miscopies
         # characters, and decoding a long dictation would cost about 13 ms a token.
