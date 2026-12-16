@@ -204,8 +204,6 @@ class Gateway:
                 (time.perf_counter() - (since or started)) * 1000,
             )
             self.log.append(f"  (interrupted: {reason})")
-        else:
-            pass
         await asyncio.gather(*pending, return_exceptions=True)
         if self.dictating:
             self.dictating = False
@@ -431,8 +429,6 @@ class Gateway:
             self.silence_s = 0.0
             if starting:
                 await self.broadcast({"type": "speech_started"})
-            else:
-                pass
         elif not self.speech:
             self.preroll.append(pcm)
         else:
@@ -569,7 +565,7 @@ async def startup() -> None:
         loop = asyncio.get_running_loop()
 
         def on_input(is_escape: bool) -> None:
-            # Esc always stops; any other key or click of the user's own takes the desktop back from a running task.
+            # Esc always stops. A physical key or click also cancels buffered speech and pending or running input.
             if is_escape or gateway.input_tasks or gateway.speech:
                 asyncio.create_task(
                     gateway.stop(
