@@ -13,6 +13,7 @@ import statistics
 import time
 import wave
 from array import array
+from collections.abc import Coroutine
 from pathlib import Path
 
 import httpx
@@ -78,6 +79,7 @@ class Gateway:
         self.tabs = None
         self.task: asyncio.Task | None = None
         self.task_text: str | None = None
+        self.input_tasks: set[asyncio.Task[None]] = set()
         self.executor: Executor | None = None
         self.pending_confirm: asyncio.Future | None = None
         self.front = None
@@ -167,27 +169,44 @@ class Gateway:
         finally:
             self.pending_confirm = None
 
+    def start_input(self, utterance: Coroutine[None, None, None]) -> asyncio.Task[None]:
+        """Track input from scheduling through transcription, routing and execution."""
+        task = asyncio.create_task(utterance)
+        self.input_tasks.add(task)
+        task.add_done_callback(self.input_tasks.discard)
+        return task
+
     async def stop(self, reason: str, since: float | None = None) -> None:
         """Emergency stop: the stop flag is set synchronously, so no action starts after this call returns."""
         started = time.perf_counter()
+        if reason == "superseded":
+            pending: set[asyncio.Task[None]] = set()
+        else:
+            self.speech.clear()
+            self.preroll.clear()
+            self.silence_s = 0.0
+            self.speculation = self.utterance_final = None
+            pending = self.input_tasks.difference({asyncio.current_task(), self.task})
+            for task in pending:
+                task.cancel()
         if self.executor:
             self.executor.stopped.set()
         if self.pending_confirm and not self.pending_confirm.done():
             self.pending_confirm.set_result(False)
-        if (
-            self.task
-            and not self.task.done()
-            and self.task is not asyncio.current_task()
-        ):
-            self.task.cancel()
-            await asyncio.gather(self.task, return_exceptions=True)
+        active = self.task
+        self.task = self.task_text = None
+        self.last_action_t = None
+        if active and not active.done() and active is not asyncio.current_task():
+            active.cancel()
+            await asyncio.gather(active, return_exceptions=True)
             self.record(
                 "interrupt_to_stop_ms",
                 (time.perf_counter() - (since or started)) * 1000,
             )
             self.log.append(f"  (interrupted: {reason})")
-        self.task = self.task_text = None
-        self.last_action_t = None
+        else:
+            pass
+        await asyncio.gather(*pending, return_exceptions=True)
         if self.dictating:
             self.dictating = False
             await self.broadcast({"type": "dictation", "on": False})
@@ -398,18 +417,22 @@ class Gateway:
         samples = array("h", pcm)
         rms = (sum(sample * sample for sample in samples) / max(1, len(samples))) ** 0.5
         if rms >= VAD_RMS:
-            if not self.speech:
+            starting = not self.speech
+            if starting:
                 self.hold()
                 # Note (Jiaxin Deng): a word starts quieter than its loudest part; without the chunks just before it,
                 # "停" lost its t and was heard as "赢".
                 self.speech = list(self.preroll)
-                await self.broadcast({"type": "speech_started"})
             elif self.speculation:
                 # The user kept talking: what was computed from the partial utterance is discarded.
                 self.speculation.cancel()
                 self.speculation = None
             self.speech.append(pcm)
             self.silence_s = 0.0
+            if starting:
+                await self.broadcast({"type": "speech_started"})
+            else:
+                pass
         elif not self.speech:
             self.preroll.append(pcm)
         else:
@@ -424,7 +447,7 @@ class Gateway:
             ):
                 self.utterance_final = asyncio.Event()
                 # Latencies are measured from the true end of speech, not from the end of the silence.
-                self.speculation = asyncio.create_task(
+                self.speculation = self.start_input(
                     self.transcribe(
                         b"".join(self.speech),
                         time.perf_counter() - self.silence_s,
@@ -547,7 +570,7 @@ async def startup() -> None:
 
         def on_input(is_escape: bool) -> None:
             # Esc always stops; any other key or click of the user's own takes the desktop back from a running task.
-            if is_escape or (gateway.task and not gateway.task.done()):
+            if is_escape or gateway.input_tasks or gateway.speech:
                 asyncio.create_task(
                     gateway.stop(
                         "key" if is_escape else "user input", time.perf_counter()
@@ -618,7 +641,7 @@ async def client_socket(socket: WebSocket) -> None:
                     gateway.hold()
                     final = asyncio.Event()
                     final.set()
-                    asyncio.create_task(
+                    gateway.start_input(
                         gateway.handle_utterance(event["text"], received, final)
                     )
                 elif event["type"] == "goto":
