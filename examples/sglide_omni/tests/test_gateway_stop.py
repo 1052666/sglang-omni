@@ -56,7 +56,9 @@ class GatewayStopTest(unittest.IsolatedAsyncioTestCase):
         """A late router response used to press a key after the stop acknowledgement."""
         await self.send_text("press enter")
         await asyncio.wait_for(self.started.wait(), timeout=5)
+        request = self.gateway.pending
         await self.gateway.stop("button")
+        self.assertTrue(request.cancelled())
         self.resume.set()
         await asyncio.sleep(0)
         self.page.keyboard.press.assert_not_awaited()
@@ -75,7 +77,9 @@ class GatewayStopTest(unittest.IsolatedAsyncioTestCase):
         for _ in range(5):
             await self.gateway.on_mic(bytes(4096))
         await asyncio.wait_for(self.started.wait(), timeout=5)
+        request = self.gateway.pending
         await self.gateway.stop("button")
+        self.assertTrue(request.cancelled())
         self.resume.set()
         await asyncio.sleep(0)
         self.page.keyboard.press.assert_not_awaited()
@@ -88,3 +92,69 @@ class GatewayStopTest(unittest.IsolatedAsyncioTestCase):
             await self.gateway.on_mic(bytes(4096))
         await asyncio.sleep(0)
         self.assertFalse(self.started.is_set())
+
+    async def test_stop_while_announcing_speech(self) -> None:
+        """A slow client must not let the first chunk reappear after STOP."""
+
+        async def notify(event: dict[str, str]) -> None:
+            if event["type"] == "speech_started":
+                self.started.set()
+                await self.resume.wait()
+
+        self.gateway.broadcast.side_effect = notify
+        audio = asyncio.create_task(
+            self.gateway.on_mic(array("h", [2000] * 2048).tobytes())
+        )
+        await asyncio.wait_for(self.started.wait(), timeout=5)
+        await self.gateway.stop("button")
+        self.resume.set()
+        await audio
+        self.assertEqual(len(self.gateway.speech), 0)
+        for _ in range(5):
+            await self.gateway.on_mic(bytes(4096))
+        self.assertIsNone(self.gateway.pending)
+
+    async def test_voice_stop_never_awaits_itself(self) -> None:
+        await self.send_text("停下来")
+        await asyncio.wait_for(self.gateway.pending, timeout=5)
+        self.assertIsNone(self.gateway.pending)
+        self.assertEqual(self.gateway.broadcast.await_args.args[0]["type"], "stopped")
+        self.page.keyboard.press.assert_not_awaited()
+
+    async def test_stop_during_partial_route(self) -> None:
+        """A transport may deliver its reply even after receiving cancellation."""
+
+        async def late_reply(request: httpx.Request) -> httpx.Response:
+            self.started.set()
+            try:
+                await self.resume.wait()
+            except asyncio.CancelledError:
+                command = (
+                    "<function=press_key><parameter=key>Enter</parameter></function>"
+                )
+                return httpx.Response(
+                    200, json={"choices": [{"message": {"content": command}}]}
+                )
+            else:
+                self.fail(f"The pending route to {request.url} was not cancelled")
+
+        with (
+            patch.object(
+                self.gateway, "transcribe", AsyncMock(return_value="press enter")
+            ),
+            patch.object(
+                self.gateway,
+                "http",
+                httpx.AsyncClient(transport=httpx.MockTransport(late_reply)),
+            ),
+        ):
+            self.addAsyncCleanup(self.gateway.http.aclose)
+            await self.gateway.on_mic(array("h", [2000] * 2048).tobytes())
+            for _ in range(2):
+                await self.gateway.on_mic(bytes(4096))
+            await asyncio.wait_for(self.started.wait(), timeout=5)
+            request = self.gateway.pending
+            self.assertFalse(self.gateway.utterance_final.is_set())
+            await asyncio.wait_for(self.gateway.stop("button"), timeout=5)
+            self.assertTrue(request.done())
+            self.page.keyboard.press.assert_not_awaited()
