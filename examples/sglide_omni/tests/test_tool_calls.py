@@ -97,15 +97,65 @@ class ToolCallTest(unittest.IsolatedAsyncioTestCase):
                     }
                 )
 
-    async def test_truncated_route_is_rejected(self) -> None:
-        """A length-limited response can contain syntactically valid call data."""
+    async def test_truncated_route_uses_screen(self) -> None:
+        """Even a complete-looking call or XML tag may be part of a longer reply."""
         call = {"function": {"name": "switch_tab", "arguments": {"index": 2}}}
-        with self.assertRaises(ValueError):
-            await self.route({"tool_calls": [call]}, "length")
-        self.assertEqual(
-            await self.route({"tool_calls": [call]}),
-            {"action": "switch_tab", "index": 2},
-        )
+        for message in (
+            {"tool_calls": [call]},
+            {
+                "tool_calls": [
+                    {"function": {"name": "switch_tab", "arguments": '{"index":'}}
+                ]
+            },
+            {"content": "<function=ignore></function>"},
+        ):
+            with self.subTest(message=message):
+                self.assertEqual(
+                    await self.route(message, "length"), {"action": "look"}
+                )
+
+    async def test_numeric_route_argument(self) -> None:
+        for index in (2, 2.0, "2"):
+            call = {"function": {"name": "switch_tab", "arguments": {"index": index}}}
+            with self.subTest(index=index):
+                route = await self.route({"tool_calls": [call]})
+                self.assertEqual(route, {"action": "switch_tab", "index": 2})
+                self.assertIs(type(route["index"]), int)
+
+    async def test_desktop_click_coordinates(self) -> None:
+        """The target description is optional and coordinates follow XML conversion."""
+        fields = {"element": "string", "x": "integer", "y": "integer"}
+        for name in ("click", "double_click"):
+            for x in (512.0, "512"):
+                for label in ({}, {"element": "Submit"}):
+                    arguments = {"x": x, "y": "42.9", **label}
+                    call = {
+                        "index": 0,
+                        "id": "a",
+                        "function": {"name": name, "arguments": json.dumps(arguments)},
+                    }
+                    with (
+                        self.subTest(name=name, arguments=arguments),
+                        patch.object(executor, "EXECUTOR_PARAMETERS", {name: fields}),
+                    ):
+                        actions = await self.stream_actions(
+                            event({"tool_calls": [call]}, "tool_calls")
+                        )
+                        self.assertEqual(
+                            actions, [{"action": name, "x": 512, "y": 42, **label}]
+                        )
+                        self.assertIs(type(actions[0]["x"]), int)
+
+    async def test_invalid_coordinate_is_rejected(self) -> None:
+        invalid = [{"x": x, "y": 2} for x in (True, None, "NaN", "inf", "", [], "text")]
+        for arguments in [{"y": 2}, {"x": 0}, *invalid]:
+            call = {
+                "index": 0,
+                "id": "a",
+                "function": {"name": "click", "arguments": json.dumps(arguments)},
+            }
+            with self.subTest(arguments=arguments), self.assertRaises(ValueError):
+                await self.stream_actions(event({"tool_calls": [call]}, "tool_calls"))
 
     async def test_mixed_stream_dispatches_once(self) -> None:
         """The same key may be exposed both as content and as a native call."""
@@ -173,11 +223,20 @@ class ToolCallTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(calls=calls), self.assertRaises(ValueError):
                 await self.stream_actions(event({"tool_calls": calls}, "tool_calls"))
 
-    async def test_single_route_only(self) -> None:
-        """Multiple simultaneous routes are ambiguous even when both are valid."""
+    async def test_multiple_routes_use_screen(self) -> None:
+        """An ambiguous route must not dispatch either call or the XML in content."""
+        call = {"function": {"name": "ignore", "arguments": "{}"}}
+        route = await self.route(
+            {"tool_calls": [call, call], "content": "<function=ignore></function>"}
+        )
+        self.assertEqual(route, {"action": "look"})
+
+    async def test_filtered_or_malformed_route_is_rejected(self) -> None:
         call = {"function": {"name": "ignore", "arguments": "{}"}}
         with self.assertRaises(ValueError):
-            await self.route({"tool_calls": [call, call]})
+            await self.route({"tool_calls": [call]}, "content_filter")
+        with self.assertRaises(ValueError):
+            await self.route({"tool_calls": call})
 
     async def test_step_limit(self) -> None:
         """The action count limit also applies to native calls."""

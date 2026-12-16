@@ -52,7 +52,7 @@ class FunctionCall(BaseModel):
 
     @field_validator("arguments", mode="before")
     @classmethod
-    def encode_arguments(cls, value: str | dict[str, str | int]) -> str:
+    def encode_arguments(cls, value: str | dict[str, str | int | float]) -> str:
         """Some compatible servers return an object in a non-streamed response."""
         return json.dumps(value) if isinstance(value, dict) else value
 
@@ -68,15 +68,24 @@ class ToolCall(BaseModel):
         arguments = json.loads(self.function.arguments)
         if name not in parameters or not isinstance(arguments, dict):
             raise ValueError(f"Invalid function call for {name}")
-        elif arguments.keys() != parameters[name].keys():
-            raise ValueError(f"Unexpected or missing arguments for {name}")
-        elif any(
-            type(arguments[key]) is not (int if kind == "integer" else str)
-            for key, kind in parameters[name].items()
-        ):
-            raise ValueError(f"Invalid argument type for {name}")
         else:
-            return tool_action(name, arguments)
+            fields = parameters[name]
+        # Desktop clicks may omit the target description, but never a coordinate.
+        required = fields.keys() - {"element"}
+        if not required <= arguments.keys() <= fields.keys():
+            raise ValueError(f"Unexpected or missing arguments for {name}")
+        else:
+            for key, value in arguments.items():
+                if fields[key] == "integer" and type(value) in (int, float, str):
+                    try:
+                        arguments[key] = int(float(value))
+                    except (ValueError, OverflowError) as exc:
+                        raise ValueError(f"Invalid integer for {name}.{key}") from exc
+                elif fields[key] == "string" and isinstance(value, str):
+                    continue
+                else:
+                    raise ValueError(f"Invalid argument type for {name}.{key}")
+        return tool_action(name, arguments)
 
 
 class ToolCallDelta(BaseModel):

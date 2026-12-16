@@ -165,20 +165,24 @@ async def route_request(
         .json()
     )
     choice = reply["choices"][0]
-    message = choice["message"]
-    calls = message.get("tool_calls")
-    if calls is not None and calls != []:
-        if choice.get("finish_reason") in ("length", "content_filter"):
-            raise ValueError("Incomplete routing tool call")
-        elif not isinstance(calls, list) or len(calls) != 1:
-            raise ValueError("Expected a single routing tool call")
-        else:
-            route = ToolCall.model_validate(calls[0]).action(ROUTER_PARAMETERS)
+    if choice.get("finish_reason") == "length":
+        return {"action": "look"}
     else:
+        message = choice["message"]
+        calls = message.get("tool_calls")
+    if calls is None or calls == []:
         try:
             route = parse_tool_call(message.get("content") or "")
         except AttributeError:
             return {"action": "look"}
+    elif choice.get("finish_reason") == "content_filter":
+        raise ValueError("Incomplete routing tool call")
+    elif not isinstance(calls, list):
+        raise ValueError("Expected a list of routing tool calls")
+    elif len(calls) > 1:
+        return {"action": "look"}
+    else:
+        route = ToolCall.model_validate(calls[0]).action(ROUTER_PARAMETERS)
     if route["action"] == "dictate":
         # Note (Jiaxin Deng): the typed text is cut from the transcript, never regenerated: this model miscopies
         # characters, and decoding a long dictation would cost about 13 ms a token.
